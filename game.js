@@ -1360,9 +1360,11 @@ function sendState(dt) {
   if (!G.net) return;
   G.sendT -= dt;
   if (!G.bot && G.sendT > 0) return;
-  G.sendT = 1 / 30;
+  G.sendT = 1 / 30; G.sentAt = performance.now();
   G.net.send(buildState());
 }
+// browsers pause the game loop in hidden tabs; keep telling the opponent we are here meanwhile
+setInterval(() => { if (G.net && !G.bot && G.mode === 'duel' && !(performance.now() - (G.sentAt || 0) < 900)) { G.sentAt = performance.now(); try { G.net.send(buildState()); } catch (e) { /* ignore */ } } }, 1000);
 function onNetState(s) {
   if (!s || typeof s !== 'object' || typeof s.sid !== 'string') return;
   const now = performance.now();

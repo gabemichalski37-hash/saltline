@@ -522,44 +522,131 @@ class RoomNet {
   }
 }
 
-/* stand-alone hosting: WebRTC through the public PeerJS broker. First to open the link hosts. */
-class PeerNet {
-  constructor(code) { this.code = code; this.cb = null; this.peer = null; this.conn = null; this.isHost = false; this.status = 'Connecting…'; this.last = 0; }
-  async start() {
-    if (!window.Peer) await loadScript(PEER_SRC);
-    const id = 'saltline-' + this.code;
-    await new Promise((res, rej) => {
-      const host = new window.Peer(id, { debug: 0 }); this.peer = host;
-      host.on('open', () => { this.isHost = true; this.status = ''; res(); });
-      host.on('connection', c => this._bind(c));
-      host.on('error', e => {
-        if (e.type === 'unavailable-id') { host.destroy(); this._guest(id).then(res, rej); }
-        else if (!this.isHost) rej(new Error(e.type)); else this.status = 'Network: ' + e.type;
-      });
-    });
+/* minimal MQTT 3.1.1 client over WebSocket (QoS 0): a public broker relays messages, so a duel
+   still connects when a network blocks direct WebRTC links */
+class MqttLink {
+  constructor(url, topic, onMsg) { this.url = url; this.topic = topic; this.onMsg = onMsg; this.ws = null; this.ok = false; this.dead = false; this.buf = new Uint8Array(0); this.ping = 0; this.fails = 0; }
+  static str(t) { const b = new TextEncoder().encode(t); return [b.length >> 8, b.length & 255, ...b]; }
+  static pkt(type, body) {
+    const len = []; let n = body.length;
+    do { let x = n % 128; n = Math.floor(n / 128); if (n > 0) x |= 128; len.push(x); } while (n > 0);
+    const out = new Uint8Array(1 + len.length + body.length); out[0] = type; out.set(len, 1); out.set(body, 1 + len.length); return out;
   }
-  _guest(id) {
-    return new Promise((res, rej) => {
-      const p = new window.Peer({ debug: 0 }); this.peer = p;
-      p.on('open', () => { this._bind(p.connect(id, { reliable: false, serialization: 'json' })); res(); });
-      p.on('error', e => {
-        if (!this.conn) rej(new Error(e.type));
-        else this.status = e.type === 'peer-unavailable' ? 'Duel not found. Ask your friend to open the link first.' : 'Network: ' + e.type;
-      });
+  open() {
+    if (this.dead) return;
+    let ws; try { ws = new WebSocket(this.url, 'mqtt'); } catch (e) { this._retry(); return; }
+    this.ws = ws; ws.binaryType = 'arraybuffer';
+    ws.onopen = () => {
+      const id = 'sl' + Math.random().toString(36).slice(2, 12);
+      ws.send(MqttLink.pkt(0x10, [...MqttLink.str('MQTT'), 4, 2, 0, 30, ...MqttLink.str(id)]));
+    };
+    ws.onmessage = e => this._data(new Uint8Array(e.data));
+    ws.onclose = ws.onerror = () => { if (this.ws !== ws) return; this.ws = null; this.ok = false; clearInterval(this.ping); this._retry(); };
+  }
+  _retry() { if (this.dead) return; this.fails++; setTimeout(() => this.open(), Math.min(10000, 1000 * this.fails)); }
+  _data(chunk) {
+    const b = new Uint8Array(this.buf.length + chunk.length); b.set(this.buf); b.set(chunk, this.buf.length);
+    let i = 0;
+    while (i + 2 <= b.length) {
+      let mul = 1, len = 0, j = i + 1, byte;
+      do { if (j >= b.length) { this.buf = b.slice(i); return; } byte = b[j++]; len += (byte & 127) * mul; mul *= 128; } while (byte & 128);
+      if (j + len > b.length) break;
+      this._packet(b[i] >> 4, b.subarray(j, j + len)); i = j + len;
+    }
+    this.buf = b.slice(i);
+  }
+  _packet(type, body) {
+    if (type === 2) { // CONNACK
+      if (body[1] !== 0) { this.ws.close(); return; }
+      this.ok = true; this.fails = 0;
+      this.ws.send(MqttLink.pkt(0x82, [0, 1, ...MqttLink.str(this.topic), 0]));
+      clearInterval(this.ping); this.ping = setInterval(() => { if (this.ws && this.ok) this.ws.send(new Uint8Array([0xC0, 0])); }, 20000);
+    } else if (type === 3) { // PUBLISH (QoS 0)
+      const tl = (body[0] << 8) | body[1];
+      try { this.onMsg(JSON.parse(new TextDecoder().decode(body.subarray(2 + tl)))); } catch (e) { /* ignore */ }
+    }
+  }
+  send(obj) {
+    if (!this.ok || !this.ws || this.ws.bufferedAmount > 65536) return;
+    const body = [...MqttLink.str(this.topic), ...new TextEncoder().encode(JSON.stringify(obj))];
+    try { this.ws.send(MqttLink.pkt(0x30, body)); } catch (e) { /* ignore */ }
+  }
+  close() { this.dead = true; clearInterval(this.ping); if (this.ws) { try { this.ws.send(new Uint8Array([0xE0, 0])); this.ws.close(); } catch (e) { /* ignore */ } } }
+}
+const RELAYS = ['wss://broker.emqx.io:8084/mqtt', 'wss://broker.hivemq.com:8884/mqtt'];
+
+/* stand-alone hosting: a direct WebRTC link through the public PeerJS broker when it works, and a
+   relay through public MQTT brokers always. Every message carries the sender's id and a counter,
+   so copies arriving by two routes are dropped. Sides come from comparing ids. */
+class PeerNet {
+  constructor(code) {
+    this.code = code; this.cb = null; this.id = Math.random().toString(36).slice(2, 10);
+    this.peer = null; this.conn = null; this.links = []; this.opp = null; this.oppQ = -1; this.q = 0;
+    this.last = 0; this.status = 'Connecting…'; this.dead = false; this.directFailed = false; this.t0 = performance.now();
+    this.noDirect = /[?&]relay\b/.test(location.search);
+  }
+  async start() {
+    const topic = 'saltline/v2/' + this.code;
+    this.links = RELAYS.map(u => new MqttLink(u, topic, m => this._recv(m)));
+    this.links.forEach(l => l.open());
+    if (!this.noDirect) this._direct().catch(() => { this.directFailed = true; });
+    this._st = setInterval(() => this._status(), 500);
+  }
+  async _direct() {
+    if (!window.Peer) await loadScript(PEER_SRC);
+    if (this.dead) return;
+    const id = 'saltline-' + this.code;
+    const host = new window.Peer(id, { debug: 0 }); this.peer = host;
+    host.on('connection', c => this._bind(c));
+    host.on('error', e => {
+      if (e.type === 'unavailable-id') {
+        host.destroy(); if (this.dead) return;
+        const p = new window.Peer({ debug: 0 }); this.peer = p;
+        p.on('open', () => this._bind(p.connect(id, { reliable: false, serialization: 'json' })));
+        p.on('error', () => { if (!this.conn) this.directFailed = true; });
+      } else if (!this.conn) this.directFailed = true;
     });
   }
   _bind(c) {
     if (this.conn && this.conn.open && this.conn !== c) { try { c.close(); } catch (e) { /* ignore */ } return; }
     this.conn = c;
-    c.on('open', () => { this.status = ''; });
-    c.on('data', d => { this.last = performance.now(); if (this.cb) this.cb(d); });
+    c.on('data', m => { this.directAt = performance.now(); this._recv(m); });
     c.on('close', () => { if (this.conn === c) this.conn = null; });
     c.on('error', () => {});
   }
-  present() { return !!(this.conn && this.conn.open) && performance.now() - this.last < 6000; }
-  side() { return this.isHost ? 0 : 1; }
-  send(s) { if (this.conn && this.conn.open) { try { this.conn.send(s); } catch (e) { /* ignore */ } } }
-  close() { try { if (this.conn) this.conn.close(); } catch (e) { /* ignore */ } try { if (this.peer) this.peer.destroy(); } catch (e) { /* ignore */ } }
+  _recv(m) {
+    if (!m || typeof m !== 'object' || typeof m.i !== 'string' || m.i === this.id || typeof m.q !== 'number') return;
+    const now = performance.now();
+    if (m.i !== this.opp) {
+      if (this.opp && now - this.last < 4000) return; // someone else is already in this duel
+      this.opp = m.i; this.oppQ = -1;
+    }
+    if (m.q <= this.oppQ) return;
+    this.oppQ = m.q; this.last = now;
+    if (this.cb) this.cb(m.s);
+  }
+  _status() {
+    const relay = this.links.some(l => l.ok), direct = !!(this.conn && this.conn.open);
+    if (relay || direct) this.status = '';
+    else if (this.directFailed && performance.now() - this.t0 > 10000) this.status = 'Cannot reach the duel servers. This network may block them; try another Wi-Fi or a phone hotspot.';
+    else this.status = 'Connecting…';
+  }
+  route() { return this.conn && this.conn.open && performance.now() - (this.directAt || 0) < 1500 ? 'direct' : this.links.some(l => l.ok) ? 'relay' : 'none'; }
+  present() { return performance.now() - this.last < 6000; }
+  side() { return this.opp && this.opp < this.id ? 1 : 0; }
+  send(s) {
+    const m = { i: this.id, q: ++this.q, s };
+    if (this.conn && this.conn.open) { try { this.conn.send(m); } catch (e) { /* ignore */ } }
+    // relay too until the direct link is proven by traffic arriving on it, then a slow heartbeat
+    const directOk = this.conn && this.conn.open && performance.now() - (this.directAt || 0) < 1500;
+    if (!directOk || this.q % 15 === 0) for (const l of this.links) l.send(m);
+  }
+  close() {
+    this.dead = true; clearInterval(this._st);
+    for (const l of this.links) l.close();
+    try { if (this.conn) this.conn.close(); } catch (e) { /* ignore */ }
+    try { if (this.peer) this.peer.destroy(); } catch (e) { /* ignore */ }
+  }
 }
 
 /* two tabs of the same browser: for local testing, add ?bc to the URL */
