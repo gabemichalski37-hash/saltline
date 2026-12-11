@@ -72,7 +72,7 @@ class Bot {
     this.yaw = Math.PI / 2; this.pitch = 0; this.hp = 100; this.ar = 50; this.dead = false; this.d = 0; this.mi = 0; this.active = false;
     this.w = 3; this.ammo = 30; this.dc = 0; this.bm = []; this.role = 'def'; this.lost = false; this.plantP = 0; this.defP = 0; this.obj = -1; this.site = 0; this.lookYaw = 0; this.lookT = 0; this.holdT = 0; this.fireT = 0; this.reloadT = 0; this.spray = 0; this.lastShotT = -9; this.ids = 0; this.sh = []; this.hit = []; this.kw = null;
     this.seen = null; this.my = null; this.prevP = null;
-    this.path = []; this.goal = -1; this.lastSeen = null; this.lastSeenT = -99; this.alertT = 0;
+    this.path = []; this.goal = -1; this.lastSeen = null; this.lastSeenT = -99; this.alertT = 0; this.reactedT = -1; this.fake = { left: 0, at: 1, peek: 0 };
     this.vis = false; this.reactT = 0; this.errX = 0; this.errY = 0; this.aimHead = false;
     this.strafeD = 1; this.strafeT = 0; this.blindT = 0; this.slowT = 0; this.stuckT = 0; this.stuckP = [28, 0]; this.time = 0; this.hb = 0;
     const self = this, e = this.e;
@@ -124,7 +124,7 @@ class Bot {
     this.yaw = sp.yaw; this.pitch = 0; this.hp = 100; this.ar = 50; this.dead = false; this.active = true; this.kw = null;
     const picks = this.dk === 'easy' ? [1, 3, 9] : this.dk === 'hard' ? [2, 2, 3, 10] : [2, 3, 1, 9, 10];
     this.w = picks[Math.floor(Math.random() * picks.length)]; this.ammo = WEAPONS[this.w].mag; this.reloadT = 0; this.fireT = 0;
-    this.path = []; this.goal = -1; this.lastSeen = null; this.lastSeenT = -99; this.heardShot = false; this.prevP = null; this.vis = false; this.blindT = 0; this.slowT = 0; this.alertT = 0;
+    this.path = []; this.goal = -1; this.lastSeen = null; this.lastSeenT = -99; this.heardShot = false; this.prevP = null; this.reactedT = -1; this.fake = { left: Math.random() < 0.65 ? (Math.random() < 0.3 ? 2 : 1) : 0, at: rnd(0.6, 1.6), peek: 0 }; this.vis = false; this.blindT = 0; this.slowT = 0; this.alertT = 0;
     this.role = G.atk === side ? 'atk' : 'def'; this.lost = false; this.plantP = 0; this.defP = 0; this.obj = -1; this.holdT = 0; this.lookT = 0;
     this.site = Math.random() < 0.5 ? 0 : 1; this.lookYaw = sp.yaw;
   }
@@ -153,6 +153,17 @@ class Bot {
     // defenders hold a site, and sometimes rotate to the other one
     if (this.obj < 0) { this.objFor = 'hold'; this.obj = nodeIn(S.x0 - 2, S.z0, S.x1 + 6, S.z1); this.holdT = rnd(14, 26); }
     return this.obj;
+  }
+  /* new information about the enemy: a defender may rotate to the site the noise came from */
+  onIntel() {
+    if (this.role !== 'def' || BOMB.planted || !this.lastSeen) return;
+    let best = this.site, bd = 1e9;
+    for (let i = 0; i < SITES.length; i++) {
+      const S = SITES[i], d = Math.hypot(this.lastSeen[0] - (S.x0 + S.x1) / 2, this.lastSeen[1] - (S.z0 + S.z1) / 2);
+      if (d < bd) { bd = d; best = i; }
+    }
+    if (best !== this.site && bd < 16 && Math.random() < 0.75) { this.site = best; this.obj = -1; this.holdT = rnd(14, 26); }
+    else { this.lookYaw = Math.atan2(-(this.lastSeen[0] - this.e.x), -(this.lastSeen[1] - this.e.z)); this.lookT = rnd(2.5, 4); }
   }
   update(dt) {
     this.time += dt; const e = this.e, D = this.D, my = this.my, ph = G.phase;
@@ -207,8 +218,16 @@ class Bot {
       } else {
         this.vis = false;
         if (this.lastSeen && this.time - this.lastSeenT < 1.0) this.turnToward(Math.atan2(-(this.lastSeen[0] - e.x), -(this.lastSeen[1] - e.z)), 0, D.turn, dt);
-        const busy = this.role === 'atk' && !BOMB.planted ? 3 : this.role === 'def' && BOMB.planted ? 1.5 : 7;
-        const chase = this.lastSeen && this.time - this.lastSeenT < busy && !(BOMB.planted && this.role === 'def' && Math.hypot(e.x - BOMB.pos[0], e.z - BOMB.pos[2]) < 1.4);
+        // react to what it saw or heard the way a player would: defenders hold or rotate instead of
+        // hunting you down, the defuser goes for the bomb, attackers only take close fights
+        const fresh = this.lastSeen && this.time - this.lastSeenT < 6;
+        if (fresh && this.lastSeenT !== this.reactedT) { this.reactedT = this.lastSeenT; this.onIntel(); }
+        const near = fresh && Math.hypot(this.lastSeen[0] - e.x, this.lastSeen[1] - e.z);
+        let busy = 0;
+        if (this.role === 'def' && !BOMB.planted) busy = near < 9 ? 2.5 : 0;
+        else if (this.role === 'atk' && !BOMB.planted) busy = near < 12 ? 2.5 : 0;
+        else if (this.role === 'atk') busy = near < 10 ? 2 : 0;
+        const chase = busy > 0 && this.time - this.lastSeenT < busy;
         let goal = chase ? nearestNode(this.lastSeen[0], this.lastSeen[1]) : this.objective();
         if (chase && goal === this.goal && !this.path.length) { this.lastSeenT = -99; goal = this.objective(); }
         this.repathT = (this.repathT || 0) - dt;
@@ -223,8 +242,15 @@ class Bot {
           if (this.role === 'atk' && !BOMB.planted && siteAt(e.x, e.z) >= 0 && e.ground) {
             acting = true; this.plantP += dt / CFG.plantTime;
             if (this.plantP >= 1) { this.plantP = 0; this.pushBm([1, r2(e.x), r2(e.y), r2(e.z), siteAt(e.x, e.z)]); }
+          } else if (this.role === 'def' && BOMB.planted && !BOMB.defused && !BOMB.exploded && Math.hypot(e.x - BOMB.pos[0], e.z - BOMB.pos[2]) < 1.6 && e.ground && this.fake.peek > 0) {
+            // fake defuse: let go of the bomb and check the angle the attacker would swing from
+            this.fake.peek -= dt; this.defP = 0;
+            const ref = this.lastSeen ? Math.atan2(-(this.lastSeen[0] - e.x), -(this.lastSeen[1] - e.z)) : this.yaw;
+            this.turnToward(ref, 0, D.turn * 0.8, dt);
           } else if (this.role === 'def' && BOMB.planted && !BOMB.defused && !BOMB.exploded && Math.hypot(e.x - BOMB.pos[0], e.z - BOMB.pos[2]) < 1.6 && e.ground) {
             acting = true; this.defP += dt / CFG.defuseTime; this.turnToward(Math.atan2(-(BOMB.pos[0] - e.x), -(BOMB.pos[2] - e.z)), -0.6, D.turn * 0.5, dt);
+            const spare = BOMB.t - CFG.defuseTime * (1 - this.defP);
+            if (this.fake.left > 0 && this.defP * CFG.defuseTime >= this.fake.at && spare > 3) { this.fake.left--; this.fake.peek = rnd(1.2, 2.6); this.fake.at = rnd(0.6, 1.6); }
             if (this.defP >= 1) { this.defP = 0; this.pushBm([2]); }
           } else if (this.role === 'def' && BOMB.planted && !BOMB.defused) {
             const d = Math.hypot(e.x - BOMB.pos[0], e.z - BOMB.pos[2]);

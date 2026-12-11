@@ -2532,7 +2532,7 @@ function updateHUD(dt) {
   if (G.phase === 'live' && !P.dead && !ACT.k) {
     if (role === 'atk' && !BOMB.planted && siteAt(P.x, P.z) >= 0) hint = 'Hold ' + kn('spike') + ' to plant the bomb';
     else if (role === 'def' && BOMB.planted && !BOMB.defused && !BOMB.exploded && Math.hypot(P.x - BOMB.pos[0], P.z - BOMB.pos[2]) < 1.7) hint = 'Hold ' + kn('spike') + ' to defuse';
-    else if (opp && Array.isArray(opp.ac) && !opp.dead) { hint = opp.ac[0] === 1 ? oppName() + ' is planting the bomb!' : oppName() + ' is defusing!'; warn = true; }
+    else if (opp && Array.isArray(opp.ac) && !opp.dead && !G.bot) { hint = opp.ac[0] === 1 ? oppName() + ' is planting the bomb!' : oppName() + ' is defusing!'; warn = true; }
   }
   setT(hud.hint, hint); hud.hint.classList.toggle('warn', warn); setO(hud.hint, hint ? 1 : 0);
   // status line
