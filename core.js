@@ -525,7 +525,7 @@ class RoomNet {
 /* minimal MQTT 3.1.1 client over WebSocket (QoS 0): a public broker relays messages, so a duel
    still connects when a network blocks direct WebRTC links */
 class MqttLink {
-  constructor(url, topic, onMsg) { this.url = url; this.topic = topic; this.onMsg = onMsg; this.ws = null; this.ok = false; this.dead = false; this.buf = new Uint8Array(0); this.ping = 0; this.fails = 0; }
+  constructor(url, topic, onMsg, auth) { this.auth = auth; this.url = url; this.topic = topic; this.onMsg = onMsg; this.ws = null; this.ok = false; this.dead = false; this.buf = new Uint8Array(0); this.ping = 0; this.fails = 0; }
   static str(t) { const b = new TextEncoder().encode(t); return [b.length >> 8, b.length & 255, ...b]; }
   static pkt(type, body) {
     const len = []; let n = body.length;
@@ -538,7 +538,8 @@ class MqttLink {
     this.ws = ws; ws.binaryType = 'arraybuffer';
     ws.onopen = () => {
       const id = 'sl' + Math.random().toString(36).slice(2, 12);
-      ws.send(MqttLink.pkt(0x10, [...MqttLink.str('MQTT'), 4, 2, 0, 30, ...MqttLink.str(id)]));
+      const a = this.auth;
+      ws.send(MqttLink.pkt(0x10, [...MqttLink.str('MQTT'), 4, a ? 0xC2 : 2, 0, 30, ...MqttLink.str(id), ...(a ? [...MqttLink.str(a[0]), ...MqttLink.str(a[1])] : [])]));
     };
     ws.onmessage = e => this._data(new Uint8Array(e.data));
     ws.onclose = ws.onerror = () => { if (this.ws !== ws) return; this.ws = null; this.ok = false; clearInterval(this.ping); this._retry(); };
@@ -573,7 +574,8 @@ class MqttLink {
   }
   close() { this.dead = true; clearInterval(this.ping); if (this.ws) { try { this.ws.send(new Uint8Array([0xE0, 0])); this.ws.close(); } catch (e) { /* ignore */ } } }
 }
-const RELAYS = ['wss://broker.emqx.io:8084/mqtt', 'wss://broker.hivemq.com:8884/mqtt'];
+const RELAYS = [['wss://public.cloud.shiftr.io', ['public', 'public']], ['wss://broker.emqx.io:8084/mqtt'], ['wss://broker.hivemq.com:8884/mqtt']];
+const NET_V = 3;
 
 /* stand-alone hosting: a direct WebRTC link through the public PeerJS broker when it works, and a
    relay through public MQTT brokers always. Every message carries the sender's id and a counter,
@@ -587,7 +589,7 @@ class PeerNet {
   }
   async start() {
     const topic = 'saltline/v2/' + this.code;
-    this.links = RELAYS.map(u => new MqttLink(u, topic, m => this._recv(m)));
+    this.links = RELAYS.map(([u, a]) => new MqttLink(u, topic, m => this._recv(m), a));
     this.links.forEach(l => l.open());
     if (!this.noDirect) this._direct().catch(() => { this.directFailed = true; });
     this._st = setInterval(() => this._status(), 500);
@@ -615,7 +617,9 @@ class PeerNet {
     c.on('error', () => {});
   }
   _recv(m) {
-    if (!m || typeof m !== 'object' || typeof m.i !== 'string' || m.i === this.id || typeof m.q !== 'number') return;
+    if (!m || typeof m !== 'object') return;
+    if (typeof m.sid === 'string' || (typeof m.i === 'string' && m.i !== this.id && m.v !== NET_V)) { this.oldPeer = performance.now(); return; }
+    if (typeof m.i !== 'string' || m.i === this.id || typeof m.q !== 'number') return;
     const now = performance.now();
     if (m.i !== this.opp) {
       if (this.opp && now - this.last < 4000) return; // someone else is already in this duel
@@ -627,15 +631,17 @@ class PeerNet {
   }
   _status() {
     const relay = this.links.some(l => l.ok), direct = !!(this.conn && this.conn.open);
-    if (relay || direct) this.status = '';
-    else if (this.directFailed && performance.now() - this.t0 > 10000) this.status = 'Cannot reach the duel servers. This network may block them; try another Wi-Fi or a phone hotspot.';
+    const now = performance.now();
+    if (this.oldPeer && now - this.oldPeer < 5000 && !this.present()) this.status = 'Your friend has a different version of the game. Both of you reload the page (Ctrl+Shift+R, or Cmd+Shift+R on a Mac).';
+    else if (relay || direct) this.status = '';
+    else if (now - this.t0 > 10000) this.status = 'Cannot reach the duel servers. This network may block them; try another Wi-Fi or a phone hotspot.';
     else this.status = 'Connecting…';
   }
   route() { return this.conn && this.conn.open && performance.now() - (this.directAt || 0) < 1500 ? 'direct' : this.links.some(l => l.ok) ? 'relay' : 'none'; }
   present() { return performance.now() - this.last < 6000; }
   side() { return this.opp && this.opp < this.id ? 1 : 0; }
   send(s) {
-    const m = { i: this.id, q: ++this.q, s };
+    const m = { v: NET_V, i: this.id, q: ++this.q, s };
     if (this.conn && this.conn.open) { try { this.conn.send(m); } catch (e) { /* ignore */ } }
     // relay too until the direct link is proven by traffic arriving on it, then a slow heartbeat
     const directOk = this.conn && this.conn.open && performance.now() - (this.directAt || 0) < 1500;
