@@ -485,6 +485,11 @@ function loadScript(src) {
 }
 const PEER_SRC = 'https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js';
 
+/* who is side 0: whoever pressed Create a duel hosts and picks the map; otherwise compare ids */
+function duelSide(oppState, idSays) {
+  const me = typeof G !== 'undefined' && G.creator ? 1 : 0, them = oppState && oppState.hc ? 1 : 0;
+  return me !== them ? (me ? 0 : 1) : idSays;
+}
 /* claude.ai artifact rooms: presence carries the state */
 class RoomNet {
   constructor(code) { this.code = code; this.cb = null; this.r = null; this.lobby = null; this.myPeer = null; this.oppPeer = null; this.status = 'Connecting…'; this.offs = []; this._lp = null; this.dead = false; }
@@ -510,10 +515,10 @@ class RoomNet {
       if (!opp || p.peer < opp.peer) opp = p;
     }
     this.oppPeer = opp ? opp.peer : null;
-    if (opp && opp.presence !== this._lp) { this._lp = opp.presence; if (this.cb) this.cb(opp.presence.s); }
+    if (opp && opp.presence !== this._lp) { this._lp = opp.presence; this.oppS = opp.presence.s; if (this.cb) this.cb(opp.presence.s); }
   }
   present() { return !!this.oppPeer; }
-  side() { return this.myPeer && this.oppPeer && this.oppPeer < this.myPeer ? 1 : 0; }
+  side() { return duelSide(this.oppS, this.myPeer && this.oppPeer && this.oppPeer < this.myPeer ? 1 : 0); }
   send(s) { if (!this.r) return; s.room = this.code; this.r.presence({ s }).catch(() => {}); }
   close() {
     this.dead = true;
@@ -626,7 +631,7 @@ class PeerNet {
       this.opp = m.i; this.oppQ = -1;
     }
     if (m.q <= this.oppQ) return;
-    this.oppQ = m.q; this.last = now;
+    this.oppQ = m.q; this.last = now; this.oppS = m.s;
     if (this.cb) this.cb(m.s);
   }
   _status() {
@@ -639,7 +644,7 @@ class PeerNet {
   }
   route() { return this.conn && this.conn.open && performance.now() - (this.directAt || 0) < 1500 ? 'direct' : this.links.some(l => l.ok) ? 'relay' : 'none'; }
   present() { return performance.now() - this.last < 6000; }
-  side() { return this.opp && this.opp < this.id ? 1 : 0; }
+  side() { return duelSide(this.oppS, this.opp && this.opp < this.id ? 1 : 0); }
   send(s) {
     const m = { v: NET_V, i: this.id, q: ++this.q, s };
     if (this.conn && this.conn.open) { try { this.conn.send(m); } catch (e) { /* ignore */ } }

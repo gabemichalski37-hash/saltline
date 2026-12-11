@@ -1349,7 +1349,7 @@ function pushOut(key, arr) {
 }
 function buildState() {
   return {
-    sid: G.sid, n: G.name, h: G.hero, mi: G.mi, d: G.myD, dc: G.myDc, hb: ++G.hb, mp: MAP_I,
+    sid: G.sid, hc: G.creator ? 1 : 0, n: G.name, h: G.hero, mi: G.mi, d: G.myD, dc: G.myDc, hb: ++G.hb, mp: MAP_I,
     p: [r2(P.x), r2(P.y), r2(P.z)], r: [r3(wrapA(aimYaw())), r3(aimPitch())], c: r2(P.crouch), w: P.weps[P.slot].w, sk: skinOf(P.weps[P.slot].w),
     rl: P.reloadT > 0 ? r2(1 - P.reloadT / curW().reload) : 0,
     hp: Math.max(0, Math.ceil(P.hp)), ar: Math.ceil(P.ar), dead: P.dead ? 1 : 0, ck: P.cloakT > 0 ? 1 : 0,
@@ -2824,10 +2824,10 @@ function renderOpen(peers) {
     row.append(s, b); box.appendChild(row);
   }
 }
-async function startGame(mode, code) {
+async function startGame(mode, code, creator) {
   AU.init(); AU.setVol(SET.vol);
   const nm = $('name').value.trim().slice(0, 14); if (nm) { SET.name = nm; saveSet(); }
-  G.name = SET.name; G.hero = SET.hero; G.mode = mode; G.code = code || null;
+  G.name = SET.name; G.hero = SET.hero; G.mode = mode; G.code = code || null; G.creator = !!creator;
   if (G.net) { try { G.net.close(); } catch (e) { /* ignore */ } }
   G.net = null; G.bot = null;
   G.mi = 0; G.myD = 0; G.myDc = 0; G.lastR = 0; G.opp = null; G.oppSid = null; G.oppPos = null; G.buf.length = 0; G.rematchReq = false;
@@ -2988,7 +2988,7 @@ function initMenu() {
   const paintDiff = () => segs.forEach(b => { b.classList.toggle('on', b.dataset.d === SET.diff); b.setAttribute('aria-pressed', b.dataset.d === SET.diff ? 'true' : 'false'); });
   segs.forEach(b => b.addEventListener('click', () => { SET.diff = b.dataset.d; saveSet(); paintDiff(); })); paintDiff();
   $('playBot').addEventListener('click', () => startGame('bot'));
-  $('host').addEventListener('click', () => startGame('duel', makeCode()));
+  $('host').addEventListener('click', () => startGame('duel', makeCode(), true));
   $('join').addEventListener('click', () => { const c = cleanCode($('code').value); if (c) startGame('duel', c); else { $('netNote').textContent = 'That code does not look right. It starts with duel-'; } });
   $('code').addEventListener('keydown', e => { if (e.key === 'Enter') $('join').click(); });
   $('joinInv').addEventListener('click', () => { const c = cleanCode(location.hash.slice(1)); if (c) startGame('duel', c); });
