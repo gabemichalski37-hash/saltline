@@ -103,12 +103,14 @@ class Bot {
       }
     }
     if (s.mi !== this.mi) { this.mi = s.mi; this.d = 0; this.dc = 0; this.kw = null; }
+    if (this.shotSeen === undefined) this.shotSeen = maxId(s.sh);
+    else if (Array.isArray(s.sh)) for (const h of s.sh) if (Array.isArray(h) && fin(h[0]) && h[0] > this.shotSeen) { this.shotSeen = h[0]; this.heardShot = true; }
     this.my = s;
   }
   takeDmg(d, src, head, from) {
     if (G.phase !== 'live' || this.dead || !this.active) return;
     applyDmg(this, d);
-    if (from && fin(from[0]) && fin(from[1])) { this.lastSeen = [from[0], from[1]]; this.lastSeenT = this.time; this.alertT = 1.5; }
+    if (from && fin(from[0]) && fin(from[1])) { this.lastSeen = [from[0], from[1]]; this.lastSeenT = this.time; this.alertT = 1.2; }
     if (this.hp <= 0) {
       this.hp = 0; this.dead = true; this.dc++; this.kw = [String(src).slice(0, 24), head ? 1 : 0]; this.plantP = this.defP = 0;
       if (this.role === 'def' || !BOMB.planted) this.loseRound();
@@ -122,7 +124,7 @@ class Bot {
     this.yaw = sp.yaw; this.pitch = 0; this.hp = 100; this.ar = 50; this.dead = false; this.active = true; this.kw = null;
     const picks = this.dk === 'easy' ? [1, 3, 9] : this.dk === 'hard' ? [2, 2, 3, 10] : [2, 3, 1, 9, 10];
     this.w = picks[Math.floor(Math.random() * picks.length)]; this.ammo = WEAPONS[this.w].mag; this.reloadT = 0; this.fireT = 0;
-    this.path = []; this.goal = -1; this.lastSeen = null; this.lastSeenT = -99; this.vis = false; this.blindT = 0; this.slowT = 0; this.alertT = 0;
+    this.path = []; this.goal = -1; this.lastSeen = null; this.lastSeenT = -99; this.heardShot = false; this.prevP = null; this.vis = false; this.blindT = 0; this.slowT = 0; this.alertT = 0;
     this.role = G.atk === side ? 'atk' : 'def'; this.lost = false; this.plantP = 0; this.defP = 0; this.obj = -1; this.holdT = 0; this.lookT = 0;
     this.site = Math.random() < 0.5 ? 0 : 1; this.lookYaw = sp.yaw;
   }
@@ -168,15 +170,23 @@ class Bot {
       const eye = [e.x, e.y + 1.62, e.z];
       const dx = chest[0] - eye[0], dz = chest[2] - eye[2]; tdist = Math.hypot(dx, chest[1] - eye[1], dz);
       let can = !my.dead && this.blindT <= 0 && tdist < 110 && (!my.ck || tdist < 6);
-      if (can && this.alertT <= 0) { const fx = -Math.sin(this.yaw), fz = -Math.cos(this.yaw); if ((dx * fx + dz * fz) / Math.max(0.01, Math.hypot(dx, dz)) < 0.05) can = false; }
+      if (can && this.alertT <= 0) { const fx = -Math.sin(this.yaw), fz = -Math.cos(this.yaw); if ((dx * fx + dz * fz) / Math.max(0.01, Math.hypot(dx, dz)) < 0.5) can = false; }
       if (can) can = losClear(eye, chest) || losClear(eye, head);
-      // hearing: running footsteps within 22 m
-      if (!can && this.prevP && !my.dead) {
-        const sp = Math.hypot(my.p[0] - this.prevP[0], my.p[2] - this.prevP[2]) / Math.max(dt, 1e-3);
-        if (sp > 4.4 && sp < 20 && tdist < 22) { this.lastSeen = [my.p[0], my.p[2]]; this.lastSeenT = this.time; }
+      // hearing gives only a rough guess, and at most about once a second: running footsteps
+      // within 16 m (walking and crouching are silent), gunshots within 35 m, plant or defuse within 25 m
+      this.hearT = (this.hearT || 0) - dt;
+      if (!can && !my.dead && this.hearT <= 0) {
+        let err = 0;
+        if (this.prevP) {
+          const sp = Math.hypot(my.p[0] - this.prevP[0], my.p[2] - this.prevP[2]) / Math.max(dt, 1e-3);
+          if (sp > 4.4 && sp < 20 && tdist < 16) err = 3;
+        }
+        if (this.heardShot && tdist < 35) err = 4;
+        if (Array.isArray(my.ac) && tdist < 25) err = 2.5;
+        if (err) { this.lastSeen = [my.p[0] + rnd(-err, err), my.p[2] + rnd(-err, err)]; this.lastSeenT = this.time; this.hearT = rnd(0.8, 1.4); }
       }
+      this.heardShot = false;
       this.prevP = [my.p[0], my.p[1], my.p[2]];
-      if (!can && !my.dead && Array.isArray(my.ac) && tdist < 45) { this.lastSeen = [my.p[0], my.p[2]]; this.lastSeenT = this.time; }
       if (can) {
         this.plantP = this.defP = 0;
         const tgt = this.aimHead ? head : chest;
@@ -196,7 +206,7 @@ class Bot {
         if (!stopToShoot) { wx = Math.cos(this.yaw) * this.strafeD * D.strafe; wz = -Math.sin(this.yaw) * this.strafeD * D.strafe; }
       } else {
         this.vis = false;
-        if (this.lastSeen && this.time - this.lastSeenT < 0.6) this.turnToward(Math.atan2(-(this.lastSeen[0] - e.x), -(this.lastSeen[1] - e.z)), 0, D.turn, dt);
+        if (this.lastSeen && this.time - this.lastSeenT < 1.0) this.turnToward(Math.atan2(-(this.lastSeen[0] - e.x), -(this.lastSeen[1] - e.z)), 0, D.turn, dt);
         const busy = this.role === 'atk' && !BOMB.planted ? 3 : this.role === 'def' && BOMB.planted ? 1.5 : 7;
         const chase = this.lastSeen && this.time - this.lastSeenT < busy && !(BOMB.planted && this.role === 'def' && Math.hypot(e.x - BOMB.pos[0], e.z - BOMB.pos[2]) < 1.4);
         let goal = chase ? nearestNode(this.lastSeen[0], this.lastSeen[1]) : this.objective();
